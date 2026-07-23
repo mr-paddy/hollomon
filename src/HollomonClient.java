@@ -2,7 +2,17 @@ import java.io.*;
 import java.net.*;
 import java.util.*;
 
-
+/**
+ * Client for the Hollomon card-trading server.
+ *
+ * Speaks a line-based text protocol: after login the server streams card
+ * lists as blocks of "CARD" / id / name / rank / price, terminated by "OK".
+ * Commands are CARDS, OFFERS, CREDITS, BUY &lt;id&gt; and SELL &lt;id&gt; &lt;price&gt;.
+ *
+ * Also runs an optional auto-trading background thread. All server I/O is
+ * guarded by a single lock so the menu thread and the auto-trader never
+ * talk over each other on the socket.
+ */
 public class HollomonClient {
     private Socket socket;
     private BufferedReader read;
@@ -15,7 +25,6 @@ public class HollomonClient {
     private String savedPassword;
     private String savedHost;
     private int savedPort;
-    private boolean isConnected;
 
     private final Object socketLock = new Object();
 
@@ -24,32 +33,41 @@ public class HollomonClient {
             socket = new Socket(host, port);
             read = new BufferedReader(new InputStreamReader(socket.getInputStream()));
             write = new PrintWriter(new OutputStreamWriter(socket.getOutputStream()), true);
+            // Remembered so reconnect() can dial back in after a dropped connection
             savedHost = host;
             savedPort = port;
         }
     }
 
-    public boolean login (String username, String password) throws IOException {
-        write.println(username.toLowerCase());
-        write.println(password);
+    /** Sends the credentials; on success the server streams the starting hand. */
+    public boolean login(String username, String password) throws IOException {
+        synchronized (socketLock) {
+            write.println(username.toLowerCase());
+            write.println(password);
 
-        String response = read.readLine();
+            String response = read.readLine();
 
-        if (response.contains("logged in successfully")) {
-            myCards = parseCards();
-            savedUsername = username;
-            savedPassword = password;
-            return true;
+            if (response.contains("logged in successfully")) {
+                myCards = parseCards();
+                savedUsername = username;
+                savedPassword = password;
+                return true;
+            }
+            return false;
         }
-        return false;
     }
 
     public boolean isConnected() {
-        return socket !=null && !socket.isClosed();
+        return socket != null && !socket.isClosed();
     }
 
+    /**
+     * Reads one card list from the server: "CARD" blocks of id / name /
+     * rank / price, ending at "OK". Malformed blocks are skipped by
+     * scanning ahead to the next CARD or OK marker.
+     */
     public ArrayList<Card> parseCards() throws IOException {
-        ArrayList<Card> card = new ArrayList<>();
+        ArrayList<Card> cards = new ArrayList<>();
 
         String line = read.readLine();
         if (line.equals("TIMEOUT")) {
@@ -57,11 +75,11 @@ public class HollomonClient {
         }
         while (line != null && !line.equals("OK")) {
             if (line.trim().equals("CARD")) {
-                 try {
+                try {
                     String idLine = read.readLine().trim().replaceAll("[^0-9]", "");
 
-
                     if (idLine.isEmpty()) {
+                        // No usable ID — consume the rest of this block and move on
                         read.readLine();
                         read.readLine();
                         read.readLine();
@@ -72,6 +90,8 @@ public class HollomonClient {
                     long cardID = Long.parseLong(idLine);
 
                     if (cardID >= 4294967290L) {
+                        // The server's special/system cards sit at the very top of
+                        // the 32-bit ID range — skip their blocks entirely
                         read.readLine();
                         read.readLine();
                         read.readLine();
@@ -80,18 +100,16 @@ public class HollomonClient {
                     }
 
                     String cardName = read.readLine().trim();
-                    String cardRank = read.readLine().trim();
-                    Card.Rank rank = Card.Rank.valueOf(cardRank);
+                    Card.Rank rank = Card.Rank.valueOf(read.readLine().trim());
                     int cardPrice = Integer.parseInt(read.readLine().trim());
 
-                    card.add(new Card(cardID, cardName, rank, cardPrice));
+                    cards.add(new Card(cardID, cardName, rank, cardPrice));
 
                 } catch (Exception e) {
-
-
+                    // Malformed block — resynchronise at the next CARD or OK
                     String nextLine;
                     while ((nextLine = read.readLine()) != null) {
-                        if (nextLine.equals("CARD") || nextLine.equals("OK"))  {
+                        if (nextLine.equals("CARD") || nextLine.equals("OK")) {
                             line = nextLine;
                             break;
                         }
@@ -104,7 +122,7 @@ public class HollomonClient {
             }
             line = read.readLine();
         }
-        return card;
+        return cards;
     }
 
     public ArrayList<Card> getMyCards() throws IOException {
@@ -124,7 +142,7 @@ public class HollomonClient {
                 throw new IOException("Server timeout");
             }
             int credit = Integer.parseInt(response);
-            read.readLine();
+            read.readLine(); // trailing OK
             return credit;
         }
     }
@@ -144,7 +162,7 @@ public class HollomonClient {
         }
     }
 
-    public boolean sellCard (long cardID, int cardPrice) throws IOException {
+    public boolean sellCard(long cardID, int cardPrice) throws IOException {
         synchronized (socketLock) {
             write.println("SELL " + cardID + " " + cardPrice);
             return read.readLine().trim().equals("OK");
@@ -154,51 +172,65 @@ public class HollomonClient {
     public void waitTwoSeconds() {
         try {
             Thread.sleep(2000);
-            } catch (InterruptedException e) {
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 
+    /** Tries up to five times to re-establish the connection and log back in. */
     public void reconnect() {
         int maxAttempts = 5;
-            for (int attempt = 0; attempt < maxAttempts; attempt++ ) {
-                waitTwoSeconds();
-                try {
-                    connect(savedHost, savedPort);
-                    login(savedUsername, savedPassword);
-                    System.out.println("Reconnected successfully!");
-                    return;
-                    } catch (IOException e){
-                        System.out.println("connection failed.....reconnecting");
-                    }
+        for (int attempt = 0; attempt < maxAttempts; attempt++) {
+            waitTwoSeconds();
+            try {
+                connect(savedHost, savedPort);
+                login(savedUsername, savedPassword);
+                System.out.println("Reconnected successfully!");
+                return;
+            } catch (IOException e) {
+                System.out.println("connection failed.....reconnecting");
+            }
         }
     }
-
 
     public void close() throws IOException {
-        if (socket != null && !socket.isClosed()) {
-            synchronized (socketLock) { socket.close(); }
+        synchronized (socketLock) {
+            if (socket != null && !socket.isClosed()) {
+                socket.close();
+            }
         }
     }
+
     public void startAutoTrading() {
         autoTrading = true;
-        new Thread(new AutoTrader()).start();
+        Thread trader = new Thread(new AutoTrader());
+        trader.setDaemon(true); // never keeps the program alive after exit
+        trader.start();
     }
 
-    public void stopAutoTrading() { autoTrading = false; }
+    public void stopAutoTrading() {
+        autoTrading = false;
+    }
 
-    public ArrayList<Card> getNewCardsBought() { return newCardsBought; }
+    public ArrayList<Card> getNewCardsBought() {
+        return newCardsBought;
+    }
 
-    public void clearNewCardsBought() { newCardsBought.clear(); }
+    public void clearNewCardsBought() {
+        newCardsBought.clear();
+    }
 
-
+    /**
+     * Background trading loop. Each cycle it buys the cheapest offered card
+     * it doesn't already own (preferring the rarest rank it can afford),
+     * then sells any duplicate cards at a fixed price per rank.
+     */
     private class AutoTrader implements Runnable {
 
+        @Override
         public void run() {
             while (autoTrading) {
-
                 try {
-
-
                     ArrayList<Card> previousCards = new ArrayList<>(myCards);
 
                     offers = getOffers();
@@ -209,93 +241,118 @@ public class HollomonClient {
                         continue;
                     }
 
+                    // Cheapest unowned offer of each rank
                     Card cheapestUnique = null;
                     Card cheapestRare = null;
                     Card cheapestUncommon = null;
                     Card cheapestCommon = null;
 
-                    //Checks card to buy
-                    for (Card offeredCard : offers) {
-                        if (offeredCard.rank == Card.Rank.UNIQUE && !myCards.contains(offeredCard)) {
-                            if (cheapestUnique == null || offeredCard.getPrice() < cheapestUnique.getPrice()) { cheapestUnique = offeredCard; }
-                        } else if (offeredCard.rank == Card.Rank.RARE && !myCards.contains(offeredCard)) {
-                            if (cheapestRare == null || offeredCard.getPrice() < cheapestRare.getPrice()) { cheapestRare = offeredCard; }
-                        } else if (offeredCard.rank == Card.Rank.UNCOMMON && !myCards.contains(offeredCard)) {
-                            if (cheapestUncommon == null || offeredCard.getPrice() < cheapestUncommon.getPrice()) { cheapestUncommon = offeredCard; }
-                        } else if (offeredCard.rank == Card.Rank.COMMON && !myCards.contains(offeredCard)) {
-                            if (cheapestCommon == null || offeredCard.getPrice() < cheapestCommon.getPrice()) { cheapestCommon = offeredCard; }
+                    for (Card offered : offers) {
+                        if (myCards.contains(offered)) {
+                            continue;
+                        }
+                        switch (offered.getRank()) {
+                            case UNIQUE:
+                                if (cheapestUnique == null || offered.getPrice() < cheapestUnique.getPrice()) {
+                                    cheapestUnique = offered;
+                                }
+                                break;
+                            case RARE:
+                                if (cheapestRare == null || offered.getPrice() < cheapestRare.getPrice()) {
+                                    cheapestRare = offered;
+                                }
+                                break;
+                            case UNCOMMON:
+                                if (cheapestUncommon == null || offered.getPrice() < cheapestUncommon.getPrice()) {
+                                    cheapestUncommon = offered;
+                                }
+                                break;
+                            case COMMON:
+                                if (cheapestCommon == null || offered.getPrice() < cheapestCommon.getPrice()) {
+                                    cheapestCommon = offered;
+                                }
+                                break;
                         }
                     }
 
-                    //buying
+                    // Buy the rarest one we can afford
                     int currentCredit = getMyCredit();
                     boolean bought = false;
-                    if (cheapestUnique != null && currentCredit >= cheapestUnique.getPrice()) { buyCard(cheapestUnique.getID());
-                    bought = true;
-                    newCardsBought.add(cheapestUnique);
+                    if (cheapestUnique != null && currentCredit >= cheapestUnique.getPrice()) {
+                        buyCard(cheapestUnique.getID());
+                        bought = true;
+                        newCardsBought.add(cheapestUnique);
                     } else if (cheapestRare != null && currentCredit >= cheapestRare.getPrice()) {
-                    buyCard(cheapestRare.getID());
-                    bought = true;
-                    newCardsBought.add(cheapestRare);
-                    } else if (cheapestUncommon != null && currentCredit >= cheapestUncommon.getPrice()) { buyCard(cheapestUncommon.getID());
-                    bought = true;
-                    newCardsBought.add(cheapestUncommon);
+                        buyCard(cheapestRare.getID());
+                        bought = true;
+                        newCardsBought.add(cheapestRare);
+                    } else if (cheapestUncommon != null && currentCredit >= cheapestUncommon.getPrice()) {
+                        buyCard(cheapestUncommon.getID());
+                        bought = true;
+                        newCardsBought.add(cheapestUncommon);
                     } else if (cheapestCommon != null && currentCredit >= cheapestCommon.getPrice()) {
-                    buyCard(cheapestCommon.getID());
-                    bought = true;
-                    newCardsBought.add(cheapestCommon);
+                        buyCard(cheapestCommon.getID());
+                        bought = true;
+                        newCardsBought.add(cheapestCommon);
                     }
 
                     if (bought) {
                         myCards = getMyCards();
                         currentCredit = getMyCredit();
-                        System.out.println("[Auto-Trading update: Card bought successfully! \nYour card list is updated and your credit available now is " + currentCredit +"]\n");
+                        System.out.println("[Auto-Trading update: Card bought successfully! \nYour card list is updated and your credit available now is " + currentCredit + "]\n");
                     }
 
                     waitTwoSeconds();
 
-                //selling
+                    // Sell duplicates (same name + rank) at a fixed price per rank
                     boolean sold = false;
-                    HashSet<Card> c = new HashSet<>();
-                    for (Card myCard:myCards) {
-                        if (c.contains(myCard)) {
-                            if (myCard.rank == Card.Rank.COMMON) {
-                                sellCard(myCard.getID(), 3);
-                                sold = true;
-                            } else if (myCard.rank == Card.Rank.UNCOMMON) {
-                                sellCard(myCard.getID(), 8);
-                                sold = true;
-                            } else if (myCard.rank == Card.Rank.RARE) {
-                                sellCard(myCard.getID(), 100);
-                                sold = true;
-                            } else if (myCard.rank == Card.Rank.UNIQUE) {
-                                sellCard(myCard.getID(), 400);
-                                sold = true;
+                    HashSet<Card> seen = new HashSet<>();
+                    for (Card myCard : myCards) {
+                        if (seen.contains(myCard)) {
+                            switch (myCard.getRank()) {
+                                case COMMON:
+                                    sellCard(myCard.getID(), 3);
+                                    break;
+                                case UNCOMMON:
+                                    sellCard(myCard.getID(), 8);
+                                    break;
+                                case RARE:
+                                    sellCard(myCard.getID(), 100);
+                                    break;
+                                case UNIQUE:
+                                    sellCard(myCard.getID(), 400);
+                                    break;
                             }
-                        } else { c.add(myCard); }
+                            sold = true;
+                        } else {
+                            seen.add(myCard);
+                        }
                     }
-                    if (sold) { myCards = getMyCards(); }
+                    if (sold) {
+                        myCards = getMyCards();
+                    }
 
+                    // Report anything that left our hand since last cycle as sold
                     HashSet<Long> currentIDs = new HashSet<>();
-                    for (Card card:myCards) {
+                    for (Card card : myCards) {
                         currentIDs.add(card.getID());
                     }
-                    for (Card old:previousCards) {
+                    for (Card old : previousCards) {
                         if (!currentIDs.contains(old.getID())) {
                             System.out.println("[Sale update: " + old + " has successfully been sold to a buyer!]\n");
                         }
                     }
 
                 } catch (IOException e) {
+                    if (!autoTrading) {
+                        break; // socket was closed because the player quit
+                    }
                     System.out.println("Connection lost, reconnecting....");
                     reconnect();
                 }
 
-                    waitTwoSeconds();
+                waitTwoSeconds();
             }
         }
-
     }
-
 }
-
